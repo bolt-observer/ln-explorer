@@ -48,6 +48,8 @@ class Settings:
     graph_file: str = ""
     plausible_domain: str = ""
     plausible_src: str = "https://plausible.io/js/script.js"
+    # Public origin used for canonical tags, robots.txt and sitemap.xml.
+    canonical_origin: str = "https://bolt.observer"
     disable_refresh: bool = False
     web_dir: str = ""
 
@@ -104,4 +106,8 @@ class Settings:
             ).strip(),
             disable_refresh=_flag("EXPLORER_DISABLE_REFRESH", False),
             web_dir=os.environ.get("WEB_DIR", str(root / "web")),
+            canonical_origin=(
+                os.environ.get("CANONICAL_ORIGIN", "").strip().rstrip("/")
+                or "https://bolt.observer"
+            ),
         )

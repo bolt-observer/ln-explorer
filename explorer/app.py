@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Flask, abort, jsonify, request, send_from_directory
+from flask import Flask, abort, jsonify, redirect, request, send_from_directory
 
 from explorer.config import Settings
 from explorer.features import FILTER_NAMES
 from explorer.funding import start_funding_resolver
 from explorer.refresh import enrich_channel, enrich_node, start_refresh
-from explorer.rgs import parse_scid
+from explorer.rgs import format_scid, parse_scid
 from explorer.routing import (
     DEFAULT_K,
     DEFAULT_TIME_BUDGET_SECONDS,
@@ -44,6 +46,34 @@ DOMAIN_RE = re.compile(r"^[a-z0-9.-]+$")
 PLAUSIBLE_PA_RE = re.compile(r"/js/pa-[A-Za-z0-9_-]+\.js$")
 PAGE_ROUTES = {"", "nodes", "stats", "search", "node", "channel", "rankings", "route"}
 PROTOCOLS = frozenset({"ipv4", "ipv6", "tor"})
+# Hosts that 301 to the canonical origin (same path and query).
+WWW_HOSTS = frozenset({"www.bolt.observer"})
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+SITEMAP_NODE_LIMIT = 1000
+STATIC_NODE_LINKS = 50
+DEFAULT_TITLE = "bolt.observer — Lightning Network explorer"
+DEFAULT_DESCRIPTION = (
+    "Public Lightning Network explorer: live gossip graph, node and channel pages, "
+    "search, and network stats."
+)
+TITLE_RE = re.compile(r"<title>.*?</title>", re.S)
+DESCRIPTION_RE = re.compile(r'<meta\s+name="description"\s+content="[^"]*"\s*/?>', re.S)
+# Crawlable links for clients that do not run JavaScript; visually hidden otherwise.
+SEO_NAV_STYLE = (
+    "position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;"
+    "clip:rect(0 0 0 0);white-space:nowrap;border:0"
+)
+
+
+def _hostname(value: str) -> str:
+    """Lower-case host name without port, from a Host or X-Forwarded-Host value."""
+    host = (value or "").split(",")[0].strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end] if end != -1 else host
+    if host.count(":") == 1:
+        host = host.rsplit(":", 1)[0]
+    return host.rstrip(".")
 
 
 def _bounded_int(name: str, default: int, lowest: int, highest: int) -> int:
@@ -140,6 +170,22 @@ def create_app(settings: Settings | None = None, store: Store | None = None, sta
                 enrich_node(store, mempool, pubkey)
             except Exception as exc:
                 logger.info("On-demand node lookup failed: %s", exc)
+
+    origin = settings.canonical_origin.rstrip("/") or "https://bolt.observer"
+
+    @app.before_request
+    def redirect_www():
+        # exe.dev sets X-Forwarded-Host to the host the client asked for.
+        forwarded = request.headers.get("X-Forwarded-Host", "")
+        host = _hostname(forwarded) if forwarded.strip() else _hostname(request.host)
+        if host in LOCAL_HOSTS or host not in WWW_HOSTS:
+            return None
+        if request.path == "/api/health":
+            return None
+        target = origin + request.path
+        if request.query_string:
+            target += "?" + request.query_string.decode("latin-1")
+        return redirect(target, code=301)
 
     @app.after_request
     def cors(response):
@@ -645,8 +691,94 @@ def create_app(settings: Settings | None = None, store: Store | None = None, sta
             store.suggestions(pubkey, min_hops=min_hops, limit=limit, sort=sort)
         )
 
-    def index_html() -> str:
-        html = (web_dir / "index.html").read_text(encoding="utf-8")
+    def canonical_path(path: str) -> str:
+        path = "/" + "/".join(part for part in path.split("/") if part)
+        parts = path.split("/")
+        if len(parts) == 3 and parts[1] == "node":
+            parts[2] = parts[2].lower()
+        elif len(parts) == 3 and parts[1] == "channel":
+            scid = parse_scid(parts[2])
+            if scid is not None:
+                parts[2] = str(scid)
+        return "/".join(parts)
+
+    def page_meta(path: str) -> tuple[str, str]:
+        """Title and description for a canonical page path."""
+        parts = [part for part in path.split("/") if part]
+        if not parts:
+            return DEFAULT_TITLE, DEFAULT_DESCRIPTION
+        head = parts[0]
+        if head == "node" and len(parts) == 2:
+            pubkey = parts[1].lower()
+            node = store.nodes.get(pubkey) if PUBKEY_RE.match(pubkey) else None
+            if node is None:
+                return "Node not found · bolt.observer", DEFAULT_DESCRIPTION
+            name = (node.alias or "").strip() or f"{pubkey[:10]}…{pubkey[-6:]}"
+            return (
+                f"{name} · Lightning node · bolt.observer",
+                f"Lightning Network node {name} ({pubkey}): channels, capacity, "
+                "fees, peers and uptime on bolt.observer.",
+            )
+        if head == "channel" and len(parts) == 2:
+            scid = parse_scid(parts[1])
+            channel = store.channels.get(scid) if scid is not None else None
+            if channel is None:
+                return "Channel not found · bolt.observer", DEFAULT_DESCRIPTION
+            short = format_scid(scid)
+            names = []
+            for peer in (channel.node1, channel.node2):
+                node = store.nodes.get(peer)
+                names.append(((node.alias if node else "") or "").strip() or peer[:10])
+            return (
+                f"Channel {short} · bolt.observer",
+                f"Lightning Network channel {short} between {names[0]} and {names[1]}: "
+                "capacity, fee policies and status on bolt.observer.",
+            )
+        sections = {
+            "nodes": ("Nodes", "All public Lightning Network nodes, sortable by capacity, channels and centrality."),
+            "rankings": ("Rankings", "Lightning Network node rankings by capacity, channel count and centrality."),
+            "stats": ("Network stats", "Lightning Network statistics over time: capacity, channels, nodes and fee rates."),
+            "search": ("Search", "Search public Lightning Network nodes and channels."),
+            "route": ("Route finder", "Find routes between Lightning Network nodes."),
+        }
+        if head in sections and len(parts) == 1:
+            title, description = sections[head]
+            return f"{title} · bolt.observer", description
+        return DEFAULT_TITLE, DEFAULT_DESCRIPTION
+
+    def top_nodes(limit: int) -> list[tuple[str, str]]:
+        rows = store.current_ranking("total_capacity", limit)
+        return [(row["pubkey"], (row.get("alias") or "").strip()) for row in rows]
+
+    def seo_nav(path: str) -> str:
+        links = [
+            ("/", "Map"),
+            ("/nodes", "Nodes"),
+            ("/rankings", "Rankings"),
+            ("/stats", "Network stats"),
+            ("/search", "Search"),
+            ("/route", "Route finder"),
+        ]
+        items = "".join(
+            f'<li><a href="{html.escape(origin + href)}">{html.escape(label)}</a></li>'
+            for href, label in links
+        )
+        node_items = ""
+        if path in ("/", "/nodes", "/rankings"):
+            node_items = "".join(
+                f'<li><a href="{html.escape(origin + "/node/" + pubkey)}">'
+                f"{html.escape(alias or pubkey)}</a></li>"
+                for pubkey, alias in top_nodes(STATIC_NODE_LINKS)
+            )
+        if node_items:
+            node_items = f"<p>Top nodes by capacity</p><ul>{node_items}</ul>"
+        return (
+            f'<nav id="seo-links" aria-label="Site sections" style="{SEO_NAV_STYLE}">'
+            f"<ul>{items}</ul>{node_items}</nav>"
+        )
+
+    def index_html(path: str | None = None, status: int = 200):
+        html_text = (web_dir / "index.html").read_text(encoding="utf-8")
         domain = settings.plausible_domain
         snippet = ""
         src = settings.plausible_src
@@ -665,20 +797,95 @@ def create_app(settings: Settings | None = None, store: Store | None = None, sta
             snippet = (
                 f'<script defer data-domain="{domain}" src="{src}"></script>'
             )
-        return html.replace("<!--PLAUSIBLE-->", snippet)
+        html_text = html_text.replace("<!--PLAUSIBLE-->", snippet)
+
+        page_path = canonical_path(request.path if path is None else path)
+        title, description = page_meta(page_path)
+        html_text = TITLE_RE.sub(
+            lambda _m: f"<title>{html.escape(title)}</title>", html_text, count=1
+        )
+        html_text = DESCRIPTION_RE.sub(
+            lambda _m: f'<meta name="description" content="{html.escape(description)}" />',
+            html_text,
+            count=1,
+        )
+        if status == 200:
+            canonical = (
+                f'<link rel="canonical" href="{html.escape(origin + page_path)}" />\n    '
+            )
+            html_text = html_text.replace("</head>", canonical + "</head>", 1)
+        else:
+            html_text = html_text.replace(
+                "</head>", '<meta name="robots" content="noindex" />\n  </head>', 1
+            )
+        html_text = html_text.replace("</body>", seo_nav(page_path) + "\n  </body>", 1)
+        response = app.response_class(html_text, status=status, mimetype="text/html")
+        return response
+
+    def page_status(subpath: str) -> int | None:
+        """HTTP status for an SPA route, or None when the path is not a page route."""
+        parts = [part for part in subpath.split("/") if part]
+        if not parts:
+            return 200
+        head = parts[0]
+        if head not in PAGE_ROUTES:
+            return None
+        if head in ("node", "channel"):
+            if len(parts) != 2:
+                return 404
+            ident = parts[1]
+            if head == "node":
+                pubkey = ident.lower()
+                known = bool(PUBKEY_RE.match(pubkey)) and pubkey in store.nodes
+            else:
+                scid = parse_scid(ident)
+                known = scid is not None and scid in store.channels
+            return 200 if known else 404
+        return 200 if len(parts) == 1 else 404
+
+    @app.get("/robots.txt")
+    def robots_txt():
+        body = f"User-agent: *\nAllow: /\n\nSitemap: {origin}/sitemap.xml\n"
+        return app.response_class(body, mimetype="text/plain")
+
+    @app.get("/sitemap.xml")
+    def sitemap_xml():
+        paths = ["/", "/nodes", "/rankings", "/stats"]
+        paths.extend(f"/node/{pubkey}" for pubkey, _alias in top_nodes(SITEMAP_NODE_LIMIT))
+        lastmod = ""
+        stamp = getattr(store, "graph_timestamp", None) or 0
+        try:
+            stamp = int(stamp)
+        except (TypeError, ValueError):
+            stamp = 0
+        if stamp > 0:
+            lastmod = datetime.fromtimestamp(stamp, timezone.utc).date().isoformat()
+        entries = []
+        for path in paths:
+            entry = f"  <url><loc>{html.escape(origin + path)}</loc>"
+            if lastmod:
+                entry += f"<lastmod>{lastmod}</lastmod>"
+            entries.append(entry + "</url>")
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            + "\n".join(entries)
+            + "\n</urlset>\n"
+        )
+        return app.response_class(body, mimetype="application/xml")
 
     @app.get("/")
     def home():
-        return index_html()
+        return index_html("/")
 
     @app.get("/<path:subpath>")
     def spa(subpath: str):
         relative = (web_dir / subpath).resolve()
         if relative.is_file() and web_dir.resolve() in relative.parents:
             return send_from_directory(web_dir, subpath)
-        head = subpath.split("/", 1)[0]
-        if head in PAGE_ROUTES:
-            return index_html()
+        status = page_status(subpath)
+        if status is not None:
+            return index_html("/" + subpath, status)
         abort(404)
 
     return app
