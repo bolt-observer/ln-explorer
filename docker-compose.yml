@@ -27,6 +27,7 @@ services:
       GRAPH_FILE: ${GRAPH_FILE:-}
       PLAUSIBLE_DOMAIN: ${PLAUSIBLE_DOMAIN:-}
       PLAUSIBLE_SRC: ${PLAUSIBLE_SRC:-https://plausible.io/js/script.js}
+      CANONICAL_ORIGIN: ${CANONICAL_ORIGIN:-https://bolt.observer}
     volumes:
       - explorer-data:/data
     restart: unless-stopped
